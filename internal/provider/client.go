@@ -51,7 +51,9 @@ func NewClient(cfg config.Provider, b *Breaker) *Client {
 	return c
 }
 
-func (c *Client) Chat(ctx context.Context, req api.ChatRequest) (*api.ChatResponse, error) {
+// Chat sends the request. userKey, when non-empty, is the caller's own
+// provider key and is used instead of the server's; it is never stored.
+func (c *Client) Chat(ctx context.Context, req api.ChatRequest, userKey string) (*api.ChatResponse, error) {
 	req.Model = c.Cfg.Model
 	req.Stream = false
 	body, _ := json.Marshal(req)
@@ -61,8 +63,8 @@ func (c *Client) Chat(ctx context.Context, req api.ChatRequest) (*api.ChatRespon
 		return nil, err
 	}
 	hreq.Header.Set("Content-Type", "application/json")
-	if c.apiKey != "" {
-		hreq.Header.Set("Authorization", "Bearer "+c.apiKey)
+	if key := firstNonEmpty(userKey, c.apiKey); key != "" {
+		hreq.Header.Set("Authorization", "Bearer "+key)
 	}
 	resp, err := c.http.Do(hreq)
 	if err != nil {
@@ -82,4 +84,11 @@ func (c *Client) Chat(ctx context.Context, req api.ChatRequest) (*api.ChatRespon
 		return nil, &Error{Status: 502, Retryable: true, Msg: "bad JSON from provider"}
 	}
 	return &out, nil
+}
+
+func firstNonEmpty(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
 }

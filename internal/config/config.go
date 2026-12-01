@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -32,6 +33,17 @@ type Provider struct {
 	// Tasks this model is a specialist for: coding, research, teaching.
 	// Empty means a generalist.
 	Tasks []string `json:"tasks,omitempty"`
+	// NoServerKey is set when api_key_env is configured but empty on this
+	// server: the provider is then only used for callers who bring their
+	// own key for it.
+	NoServerKey bool `json:"-"`
+}
+
+// KeyName is the short name users pass their own key under, derived from
+// api_key_env: GROQ_API_KEY -> "groq" (header X-Provider-Key-Groq).
+// Empty for providers that need no key (local/mock models).
+func (p Provider) KeyName() string {
+	return strings.ToLower(strings.TrimSuffix(p.APIKeyEnv, "_API_KEY"))
 }
 
 // HasTask reports whether the provider declared itself good at task.
@@ -95,9 +107,10 @@ func Load() (*Config, error) {
 	return c, c.validate()
 }
 
-// validate fills defaults and drops providers whose API key is missing, so
-// one config file works whether you have 1 key or 5. Skipped providers are
-// returned so main can log them.
+// validate fills defaults and marks providers whose API key is missing, so
+// one config file works whether you have 1 key or 5. Those providers stay
+// available to callers who bring their own key; they are listed in Skipped
+// so main can log them.
 func (c *Config) validate() error {
 	if c.AdminToken == "" && c.SignupCode == "" && len(c.Tenants) == 0 {
 		return fmt.Errorf("no tenants configured and no ADMIN_TOKEN / SIGNUP_INVITE_CODE to create them")
@@ -109,7 +122,7 @@ func (c *Config) validate() error {
 		}
 		if p.APIKeyEnv != "" && os.Getenv(p.APIKeyEnv) == "" {
 			c.Skipped = append(c.Skipped, p.Name+" (no "+p.APIKeyEnv+")")
-			continue
+			p.NoServerKey = true
 		}
 		if p.TimeoutMS == 0 {
 			p.TimeoutMS = 10000
@@ -121,7 +134,7 @@ func (c *Config) validate() error {
 	}
 	c.Providers = kept
 	if len(c.Providers) == 0 {
-		return fmt.Errorf("no usable providers: set at least one API key (see docs/DEPLOY.md)")
+		return fmt.Errorf("no providers configured")
 	}
 	return nil
 }

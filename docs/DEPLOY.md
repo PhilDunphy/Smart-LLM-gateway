@@ -47,6 +47,13 @@ print(r.choices[0].message.content)
 ```
 `model` can be `auto`, `coding`, `research`, `teaching`, `general`, `small` or `large`.
 
+**Bring your own key (for tech-savvy friends):** in the API key box, paste your own Groq / Gemini / OpenRouter keys under "Use your own provider keys". Those requests then run on *your* provider quota, don't count against the shared daily budget, and keep working after it runs out. Keys stay in the browser and travel only with each request. The gateway never stores or logs them. From code, send them as headers:
+```python
+client = OpenAI(base_url="https://YOUR-APP.onrender.com/v1", api_key="sk-...",
+                default_headers={"X-Provider-Key-Groq": "gsk_...", "X-Provider-Key-Gemini": "AIza..."})
+```
+The response header `X-Gateway-Key: own` confirms your key was used. A provider the server has no key for is still usable by people who bring their own.
+
 **Admin** (replace `$ADMIN` with your ADMIN_TOKEN):
 ```bash
 # create a key with custom limits
