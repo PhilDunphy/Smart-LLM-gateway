@@ -37,12 +37,14 @@ func NewBandit(rdb *redis.Client, epsilon, costWeight float64) *Bandit {
 	return &Bandit{rdb: rdb, epsilon: epsilon, costWeight: costWeight}
 }
 
-func key(p string) string { return "bandit:" + p }
+// Stats are kept per (task, provider): a model can be great at coding and
+// mediocre at teaching, so it gets a separate score for each.
+func key(task, p string) string { return "bandit:" + task + ":" + p }
 
 // Rank returns the providers ordered best-first. Callers try them in order,
 // which doubles as the failover order.
-func (b *Bandit) Rank(ctx context.Context, ps []config.Provider) ([]config.Provider, []ArmStats) {
-	stats := b.Stats(ctx, ps)
+func (b *Bandit) Rank(ctx context.Context, task string, ps []config.Provider) ([]config.Provider, []ArmStats) {
+	stats := b.Stats(ctx, task, ps)
 	idx := make([]int, len(ps))
 	for i := range idx {
 		idx[i] = i
@@ -59,11 +61,11 @@ func (b *Bandit) Rank(ctx context.Context, ps []config.Provider) ([]config.Provi
 	return out, stats
 }
 
-func (b *Bandit) Stats(ctx context.Context, ps []config.Provider) []ArmStats {
+func (b *Bandit) Stats(ctx context.Context, task string, ps []config.Provider) []ArmStats {
 	pipe := b.rdb.Pipeline()
 	cmds := make([]*redis.SliceCmd, len(ps))
 	for i, p := range ps {
-		cmds[i] = pipe.HMGet(ctx, key(p.Name), "pulls", "reward")
+		cmds[i] = pipe.HMGet(ctx, key(task, p.Name), "pulls", "reward")
 	}
 	_, _ = pipe.Exec(ctx) // on Redis failure every arm looks new: still safe
 	out := make([]ArmStats, len(ps))
@@ -83,10 +85,10 @@ func (b *Bandit) Stats(ctx context.Context, ps []config.Provider) []ArmStats {
 }
 
 // Update records one observed reward in [0,1] for a provider.
-func (b *Bandit) Update(ctx context.Context, provider string, reward float64) error {
+func (b *Bandit) Update(ctx context.Context, task, provider string, reward float64) error {
 	pipe := b.rdb.TxPipeline()
-	pipe.HIncrByFloat(ctx, key(provider), "pulls", 1)
-	pipe.HIncrByFloat(ctx, key(provider), "reward", reward)
+	pipe.HIncrByFloat(ctx, key(task, provider), "pulls", 1)
+	pipe.HIncrByFloat(ctx, key(task, provider), "reward", reward)
 	_, err := pipe.Exec(ctx)
 	return err
 }

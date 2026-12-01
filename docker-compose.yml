@@ -12,6 +12,12 @@ services:
       REDIS_ADDR: redis:6379
       TENANTS_FILE: /config/tenants.json
       PROVIDERS_FILE: /config/${PROVIDERS:-providers.json}
+      # real models: PROVIDERS=providers.cloud.json plus keys in a .env file
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-local-admin}
+      SIGNUP_INVITE_CODE: ${SIGNUP_INVITE_CODE:-}
       BANDIT_EPSILON: "0.1"
       ROUTER_THRESHOLD: "0.5"
       BREAKER_FAILURE_THRESHOLD: "3"
@@ -31,7 +37,7 @@ services:
     ports: ["9001:9000"]
   mock-small-b:
     <<: *mock
-    environment: { MODEL_NAME: tiny-3b, LATENCY_MS: "90", VERBOSITY: "2" }
+    environment: { MODEL_NAME: tiny-3b-coder, LATENCY_MS: "90", VERBOSITY: "2" }
     ports: ["9002:9000"]
   # "large" tier: slower and pricier, like a hosted 70B+ model
   mock-large-a:

@@ -44,7 +44,7 @@ const keyA, keyB = "sk-a", "sk-b"
 
 func setup(t *testing.T) (http.Handler, map[string]*fakeLLM, *miniredis.Miniredis) {
 	mr := miniredis.RunT(t)
-	fakes := map[string]*fakeLLM{"small-a": newFake(t, "small-a"), "large-a": newFake(t, "large-a")}
+	fakes := map[string]*fakeLLM{"small-a": newFake(t, "small-a"), "large-a": newFake(t, "large-a"), "coder": newFake(t, "coder")}
 	cfg := &config.Config{
 		CacheTTL: time.Minute, Epsilon: 0, RouterThreshold: 0.5, InjectionMode: "block",
 		BreakerThreshold: 2, BreakerCooldown: time.Minute,
@@ -55,7 +55,10 @@ func setup(t *testing.T) (http.Handler, map[string]*fakeLLM, *miniredis.Miniredi
 		Providers: []config.Provider{
 			{Name: "small-a", Tier: "small", BaseURL: fakes["small-a"].srv.URL, TimeoutMS: 1000, LatencySLOMS: 1000},
 			{Name: "large-a", Tier: "large", BaseURL: fakes["large-a"].srv.URL, CostPer1K: 0.002, TimeoutMS: 1000, LatencySLOMS: 1000},
+			{Name: "coder", Tier: "small", BaseURL: fakes["coder"].srv.URL, TimeoutMS: 1000, LatencySLOMS: 1000, Tasks: []string{"coding"}},
 		},
+		AdminToken: "admin-secret", SignupCode: "arnav", MaxOutputTokens: 512,
+		FreeTier: config.Tenant{RequestsPerMinute: 10, Burst: 2, DailyTokenBudget: 5000},
 	}
 	cfg.Tenants[0].APIKeySHA256 = sha(keyA)
 	cfg.Tenants[1].APIKeySHA256 = sha(keyB)
@@ -110,6 +113,7 @@ func TestHardPromptGoesLarge(t *testing.T) {
 func TestFailoverAndCircuitBreaker(t *testing.T) {
 	h, fakes, _ := setup(t)
 	fakes["small-a"].fail.Store(true)
+	fakes["coder"].fail.Store(true) // whole small tier down
 	w := do(h, keyA, `{"temperature":1,"messages":[{"role":"user","content":"q1"}]}`)
 	if w.Code != 200 || w.Header().Get("X-Gateway-Provider") != "large-a" || w.Header().Get("X-Gateway-Failover-Tier") != "large" {
 		t.Fatalf("expected failover to large: code=%d headers=%v", w.Code, w.Header())
@@ -124,6 +128,7 @@ func TestFailoverAndCircuitBreaker(t *testing.T) {
 func TestAllProvidersDown(t *testing.T) {
 	h, fakes, _ := setup(t)
 	fakes["small-a"].fail.Store(true)
+	fakes["coder"].fail.Store(true)
 	fakes["large-a"].fail.Store(true)
 	if w := do(h, keyA, easy); w.Code != 503 {
 		t.Fatalf("got %d", w.Code)
@@ -180,13 +185,88 @@ func TestFeedback(t *testing.T) {
 	if c := post(keyA, `{"request_id":"`+id+`","score":7}`); c != 400 {
 		t.Fatalf("got %d", c)
 	}
-	var stats map[string][]map[string]any
+	var stats map[string]map[string][]map[string]any
 	r := httptest.NewRequest("GET", "/v1/router/stats", nil)
 	r.Header.Set("Authorization", "Bearer "+keyA)
 	rw := httptest.NewRecorder()
 	h.ServeHTTP(rw, r)
 	_ = json.Unmarshal(rw.Body.Bytes(), &stats)
-	if stats["small"][0]["pulls"].(float64) != 2 {
+	if stats["general"]["small"][0]["pulls"].(float64) != 2 {
 		t.Fatalf("expected 2 pulls (1 implicit + 1 feedback), got %v", stats)
+	}
+}
+
+func TestCodingGoesToSpecialist(t *testing.T) {
+	h, _, _ := setup(t)
+	w := do(h, keyA, `{"messages":[{"role":"user","content":"write a python function to reverse a list"}]}`)
+	if w.Header().Get("X-Gateway-Task") != "coding" || w.Header().Get("X-Gateway-Provider") != "coder" || w.Header().Get("X-Gateway-Specialist") != "true" {
+		t.Fatalf("headers=%v", w.Header())
+	}
+	// A non-coding easy prompt must not use the coding specialist first.
+	w = do(h, keyA, `{"messages":[{"role":"user","content":"hi there friend"}]}`)
+	if w.Header().Get("X-Gateway-Task") != "general" || w.Header().Get("X-Gateway-Provider") == "coder" {
+		t.Fatalf("headers=%v", w.Header())
+	}
+}
+
+func TestSpecialistDownFallsBack(t *testing.T) {
+	h, fakes, _ := setup(t)
+	fakes["coder"].fail.Store(true)
+	w := do(h, keyA, `{"model":"coding","temperature":1,"messages":[{"role":"user","content":"hello"}]}`)
+	if w.Code != 200 || w.Header().Get("X-Gateway-Provider") != "small-a" || w.Header().Get("X-Gateway-Task") != "coding" {
+		t.Fatalf("code=%d headers=%v", w.Code, w.Header())
+	}
+}
+
+func req(h http.Handler, method, path, auth, body string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	if auth != "" {
+		r.Header.Set("Authorization", "Bearer "+auth)
+	}
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	return w
+}
+
+func TestSignupAndAdmin(t *testing.T) {
+	h, _, _ := setup(t)
+	if w := req(h, "POST", "/v1/signup", "", `{"name":"rohini","invite_code":"wrong"}`); w.Code != 403 {
+		t.Fatalf("wrong invite: %d", w.Code)
+	}
+	w := req(h, "POST", "/v1/signup", "", `{"name":"rohini","invite_code":"arnav"}`)
+	if w.Code != 201 {
+		t.Fatalf("signup: %d %s", w.Code, w.Body)
+	}
+	var out map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	newKey := out["api_key"].(string)
+	if c := do(h, newKey, easy).Code; c != 200 {
+		t.Fatalf("new key should work, got %d", c)
+	}
+	if w := req(h, "POST", "/v1/signup", "", `{"name":"rohini","invite_code":"arnav"}`); w.Code != 409 {
+		t.Fatalf("duplicate: %d", w.Code)
+	}
+	if w := req(h, "GET", "/admin/tenants", "nope", ""); w.Code != 401 {
+		t.Fatalf("admin without token: %d", w.Code)
+	}
+	if w := req(h, "POST", "/admin/tenants", "admin-secret", `{"name":"team-gamma","requests_per_minute":100}`); w.Code != 201 {
+		t.Fatalf("admin create: %d %s", w.Code, w.Body)
+	}
+	if w := req(h, "DELETE", "/admin/tenants/rohini", "admin-secret", ""); w.Code != 200 {
+		t.Fatalf("revoke: %d", w.Code)
+	}
+	if c := do(h, newKey, easy).Code; c != 401 {
+		t.Fatalf("revoked key should fail, got %d", c)
+	}
+}
+
+func TestUIAndInfo(t *testing.T) {
+	h, _, _ := setup(t)
+	if w := req(h, "GET", "/", "", ""); w.Code != 200 || !strings.Contains(w.Body.String(), "Smart LLM Gateway") {
+		t.Fatalf("ui: %d", w.Code)
+	}
+	w := req(h, "GET", "/v1/info", "", "")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"signup_enabled":true`) || strings.Contains(w.Body.String(), "base_url") {
+		t.Fatalf("info: %d %s", w.Code, w.Body)
 	}
 }

@@ -29,11 +29,29 @@ type Provider struct {
 	TimeoutMS    int     `json:"timeout_ms"`
 	APIKeyEnv    string  `json:"api_key_env,omitempty"`
 	LatencySLOMS int     `json:"latency_slo_ms"`
+	// Tasks this model is a specialist for: coding, research, teaching.
+	// Empty means a generalist.
+	Tasks []string `json:"tasks,omitempty"`
+}
+
+// HasTask reports whether the provider declared itself good at task.
+func (p Provider) HasTask(task string) bool {
+	for _, t := range p.Tasks {
+		if t == task {
+			return true
+		}
+	}
+	return false
 }
 
 type Config struct {
 	ListenAddr       string
-	RedisAddr        string
+	RedisURL         string // redis:// or rediss:// (Upstash); wins over RedisAddr
+	RedisAddr        string // host:port; if both are empty an embedded Redis is used
+	AdminToken       string // enables /admin/tenants when set
+	SignupCode       string // enables public /v1/signup when set (invite code)
+	MaxOutputTokens  int    // caps max_tokens per request to protect free quotas
+	FreeTier         Tenant // limits for self-service signups
 	CacheTTL         time.Duration
 	Epsilon          float64 // bandit exploration rate
 	CostWeight       float64 // how much the bandit penalises expensive providers
@@ -43,12 +61,23 @@ type Config struct {
 	BreakerCooldown  time.Duration
 	Tenants          []Tenant
 	Providers        []Provider
+	Skipped          []string // providers dropped because their key is missing
 }
 
 func Load() (*Config, error) {
 	c := &Config{
-		ListenAddr:       env("LISTEN_ADDR", ":8080"),
-		RedisAddr:        env("REDIS_ADDR", "localhost:6379"),
+		ListenAddr:      listenAddr(),
+		RedisURL:        os.Getenv("REDIS_URL"),
+		RedisAddr:       os.Getenv("REDIS_ADDR"),
+		AdminToken:      os.Getenv("ADMIN_TOKEN"),
+		SignupCode:      os.Getenv("SIGNUP_INVITE_CODE"),
+		MaxOutputTokens: envInt("MAX_OUTPUT_TOKENS", 1024),
+		FreeTier: Tenant{
+			RequestsPerMinute: envInt("FREE_TIER_RPM", 20),
+			Burst:             envInt("FREE_TIER_BURST", 5),
+			DailyTokenBudget:  int64(envInt("FREE_TIER_DAILY_TOKENS", 50000)),
+			Priority:          "low",
+		},
 		CacheTTL:         time.Duration(envInt("CACHE_TTL_SECONDS", 600)) * time.Second,
 		Epsilon:          envFloat("BANDIT_EPSILON", 0.1),
 		CostWeight:       envFloat("BANDIT_COST_WEIGHT", 50),
@@ -66,27 +95,45 @@ func Load() (*Config, error) {
 	return c, c.validate()
 }
 
+// validate fills defaults and drops providers whose API key is missing, so
+// one config file works whether you have 1 key or 5. Skipped providers are
+// returned so main can log them.
 func (c *Config) validate() error {
-	if len(c.Tenants) == 0 {
-		return fmt.Errorf("no tenants configured")
+	if c.AdminToken == "" && c.SignupCode == "" && len(c.Tenants) == 0 {
+		return fmt.Errorf("no tenants configured and no ADMIN_TOKEN / SIGNUP_INVITE_CODE to create them")
 	}
-	tiers := map[string]int{}
-	for i, p := range c.Providers {
+	var kept []Provider
+	for _, p := range c.Providers {
 		if p.Tier != "small" && p.Tier != "large" {
 			return fmt.Errorf("provider %q: tier must be small or large", p.Name)
 		}
+		if p.APIKeyEnv != "" && os.Getenv(p.APIKeyEnv) == "" {
+			c.Skipped = append(c.Skipped, p.Name+" (no "+p.APIKeyEnv+")")
+			continue
+		}
 		if p.TimeoutMS == 0 {
-			c.Providers[i].TimeoutMS = 10000
+			p.TimeoutMS = 10000
 		}
 		if p.LatencySLOMS == 0 {
-			c.Providers[i].LatencySLOMS = 2000
+			p.LatencySLOMS = 2000
 		}
-		tiers[p.Tier]++
+		kept = append(kept, p)
 	}
-	if tiers["small"] == 0 || tiers["large"] == 0 {
-		return fmt.Errorf("need at least one small and one large provider")
+	c.Providers = kept
+	if len(c.Providers) == 0 {
+		return fmt.Errorf("no usable providers: set at least one API key (see docs/DEPLOY.md)")
 	}
 	return nil
+}
+
+func listenAddr() string {
+	if v := os.Getenv("LISTEN_ADDR"); v != "" {
+		return v
+	}
+	if p := os.Getenv("PORT"); p != "" { // Render, Fly, Railway, Heroku convention
+		return ":" + p
+	}
+	return ":8080"
 }
 
 func readJSON(path string, v any) error {

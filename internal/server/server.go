@@ -8,7 +8,6 @@ package server
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -32,6 +31,8 @@ import (
 	"github.com/PhilDunphy/Smart-LLM-gateway/internal/provider"
 	"github.com/PhilDunphy/Smart-LLM-gateway/internal/ratelimit"
 	"github.com/PhilDunphy/Smart-LLM-gateway/internal/router"
+	"github.com/PhilDunphy/Smart-LLM-gateway/internal/tenant"
+	"github.com/PhilDunphy/Smart-LLM-gateway/internal/web"
 )
 
 type Server struct {
@@ -42,8 +43,8 @@ type Server struct {
 	bandit   *router.Bandit
 	clients  map[string]*provider.Client
 	byTier   map[string][]config.Provider
-	tenants  map[string]config.Tenant // sha256(api key) -> tenant
-	largeRef float64                  // cheapest large-tier price, baseline for "saved $"
+	tenants  *tenant.Store
+	largeRef float64 // cheapest large-tier price, baseline for "saved $"
 	log      *slog.Logger
 }
 
@@ -55,7 +56,7 @@ func New(cfg *config.Config, rdb *redis.Client, log *slog.Logger) *Server {
 		bandit:   router.NewBandit(rdb, cfg.Epsilon, cfg.CostWeight),
 		clients:  map[string]*provider.Client{},
 		byTier:   map[string][]config.Provider{},
-		tenants:  map[string]config.Tenant{},
+		tenants:  tenant.NewStore(rdb, cfg.Tenants),
 		largeRef: math.MaxFloat64,
 	}
 	for _, p := range cfg.Providers {
@@ -65,8 +66,8 @@ func New(cfg *config.Config, rdb *redis.Client, log *slog.Logger) *Server {
 			s.largeRef = p.CostPer1K
 		}
 	}
-	for _, t := range cfg.Tenants {
-		s.tenants[strings.ToLower(t.APIKeySHA256)] = t
+	if s.largeRef == math.MaxFloat64 { // no large tier configured
+		s.largeRef = 0
 	}
 	return s
 }
@@ -77,6 +78,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/feedback", s.feedback)
 	mux.HandleFunc("GET /v1/models", s.models)
 	mux.HandleFunc("GET /v1/router/stats", s.stats)
+	mux.HandleFunc("GET /v1/info", s.info)
+	mux.HandleFunc("POST /v1/signup", s.signup)
+	mux.HandleFunc("GET /admin/tenants", s.adminList)
+	mux.HandleFunc("POST /admin/tenants", s.adminCreate)
+	mux.HandleFunc("DELETE /admin/tenants/{name}", s.adminRevoke)
+	mux.Handle("GET /{$}", web.Handler())
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) })
 	mux.HandleFunc("GET /readyz", s.ready)
 	mux.Handle("GET /metrics", promhttp.Handler())
@@ -125,6 +132,10 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.MaxTokens <= 0 || req.MaxTokens > s.cfg.MaxOutputTokens {
+		req.MaxTokens = s.cfg.MaxOutputTokens // protects free-tier quotas
+	}
+
 	// 1. Rate limit. If Redis is down we FAIL OPEN: a brief window without
 	// limits is better than a full outage of every team's AI features.
 	allowed, retry, err := s.limiter.Allow(ctx, t.Name, t.RequestsPerMinute, t.Burst)
@@ -162,13 +173,18 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Guardrail-Flag", "prompt_injection")
 	}
 
-	// 4. Route.
+	// 4. Route: difficulty picks the tier, task type picks the specialists.
 	f := router.Classify(req.Messages)
 	tier := router.Tier(req.Model, f, s.cfg.RouterThreshold)
-	forced := req.Model == "small" || req.Model == "large"
+	task, forcedTask := router.ForcedTask(req.Model)
+	if !forcedTask {
+		task, _ = router.ClassifyTask(req.Messages)
+	}
+	forced := req.Model == "small" || req.Model == "large" || forcedTask
 	metrics.Difficulty.Observe(f.Score)
-	metrics.RouterDecisions.WithLabelValues(tier, strconv.FormatBool(forced)).Inc()
+	metrics.RouterDecisions.WithLabelValues(tier, task, strconv.FormatBool(forced)).Inc()
 	w.Header().Set("X-Gateway-Tier", tier)
+	w.Header().Set("X-Gateway-Task", task)
 	w.Header().Set("X-Gateway-Difficulty", strconv.FormatFloat(f.Score, 'f', 2, 64))
 
 	// 5. Cache.
@@ -189,7 +205,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 6. Call providers.
-	resp, p, err := s.callWithFailover(ctx, tier, req)
+	resp, p, err := s.callWithFailover(ctx, task, tier, req)
 	if err != nil {
 		metrics.Requests.WithLabelValues(t.Name, tier, "none", "503").Inc()
 		s.log.Error("all providers failed", "req", reqID, "tier", tier, "err", err)
@@ -215,7 +231,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	metrics.Requests.WithLabelValues(t.Name, tier, p.Name, "200").Inc()
 	metrics.Latency.WithLabelValues(tier, "miss").Observe(time.Since(start).Seconds())
 
-	s.rdb.Set(ctx, "reqmeta:"+reqID, t.Name+"|"+p.Name, time.Hour) // for /v1/feedback
+	s.rdb.Set(ctx, "reqmeta:"+reqID, t.Name+"|"+task+"|"+p.Name, time.Hour) // for /v1/feedback
 	if ckey != "" {
 		s.cache.Set(ctx, ckey, resp)
 	}
@@ -225,22 +241,50 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	if p.Tier != tier {
 		w.Header().Set("X-Gateway-Failover-Tier", p.Tier)
 	}
+	w.Header().Set("X-Gateway-Specialist", strconv.FormatBool(p.HasTask(task)))
 	if ckey != "" {
 		w.Header().Set("X-Cache", "MISS")
 	}
-	s.log.Info("chat", "req", reqID, "tenant", t.Name, "tier", tier, "provider", p.Name,
+	s.log.Info("chat", "req", reqID, "tenant", t.Name, "tier", tier, "task", task, "provider", p.Name,
 		"difficulty", f.Score, "tokens", tokens, "ms", time.Since(start).Milliseconds())
 	writeJSON(w, 200, resp)
 }
 
-// callWithFailover tries providers of the chosen tier in bandit order, then
-// the other tier as a last resort. Each provider gets up to 2 attempts with
-// jittered exponential backoff; providers whose circuit is open are skipped
-// instantly.
-func (s *Server) callWithFailover(ctx context.Context, tier string, req api.ChatRequest) (*api.ChatResponse, config.Provider, error) {
-	primary, _ := s.bandit.Rank(ctx, s.byTier[tier])
-	fallback, _ := s.bandit.Rank(ctx, s.byTier[otherTier(tier)])
-	cands := append(primary, fallback...)
+// candidates orders every provider for this request:
+//
+//  1. specialists for the task in the chosen tier (bandit-ranked)
+//  2. the other providers in that tier
+//  3. specialists in the other tier
+//  4. everyone else
+//
+// So a coding prompt reaches a coding model first, but the request still
+// succeeds if every coding model is down.
+func (s *Server) candidates(ctx context.Context, task, tier string) []config.Provider {
+	var out []config.Provider
+	add := func(ps []config.Provider) {
+		ranked, _ := s.bandit.Rank(ctx, task, ps)
+		out = append(out, ranked...)
+	}
+	for _, t := range []string{tier, otherTier(tier)} {
+		var spec, rest []config.Provider
+		for _, p := range s.byTier[t] {
+			if p.HasTask(task) {
+				spec = append(spec, p)
+			} else {
+				rest = append(rest, p)
+			}
+		}
+		add(spec)
+		add(rest)
+	}
+	return out
+}
+
+// callWithFailover tries candidates in order. Each provider gets up to 2
+// attempts with jittered exponential backoff; providers whose circuit is
+// open are skipped instantly.
+func (s *Server) callWithFailover(ctx context.Context, task, tier string, req api.ChatRequest) (*api.ChatResponse, config.Provider, error) {
+	cands := s.candidates(ctx, task, tier)
 
 	lastErr := errors.New("no provider available (all circuits open)")
 	for i, p := range cands {
@@ -269,7 +313,7 @@ func (s *Server) callWithFailover(ctx context.Context, tier string, req api.Chat
 				if time.Since(t0) > time.Duration(p.LatencySLOMS)*time.Millisecond {
 					reward = 0.5
 				}
-				_ = s.bandit.Update(ctx, p.Name, reward)
+				_ = s.bandit.Update(ctx, task, p.Name, reward)
 				if i > 0 {
 					metrics.Failovers.WithLabelValues(tier, p.Tier).Inc()
 				}
@@ -283,7 +327,7 @@ func (s *Server) callWithFailover(ctx context.Context, tier string, req api.Chat
 				break
 			}
 		}
-		_ = s.bandit.Update(ctx, p.Name, 0)
+		_ = s.bandit.Update(ctx, task, p.Name, 0)
 	}
 	return nil, config.Provider{}, lastErr
 }
@@ -300,14 +344,15 @@ func (s *Server) feedback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	meta, err := s.rdb.Get(r.Context(), "reqmeta:"+fb.RequestID).Result()
-	tenant, prov, _ := strings.Cut(meta, "|")
-	if err != nil || tenant != t.Name {
+	parts := strings.Split(meta, "|")
+	if err != nil || len(parts) != 3 || parts[0] != t.Name {
 		writeErr(w, 404, "not_found", "unknown or expired request_id")
 		return
 	}
-	_ = s.bandit.Update(r.Context(), prov, fb.Score)
+	task, prov := parts[1], parts[2]
+	_ = s.bandit.Update(r.Context(), task, prov, fb.Score)
 	metrics.Feedback.WithLabelValues(prov).Observe(fb.Score)
-	writeJSON(w, 202, map[string]string{"status": "recorded", "provider": prov})
+	writeJSON(w, 202, map[string]string{"status": "recorded", "provider": prov, "task": task})
 }
 
 func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
@@ -316,23 +361,28 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	out := map[string]any{}
-	for tier, ps := range s.byTier {
-		arms := s.bandit.Stats(r.Context(), ps)
-		rows := make([]map[string]any, len(arms))
-		for i, a := range arms {
-			rows[i] = map[string]any{
-				"provider": a.Provider, "pulls": a.Pulls, "mean_reward": round(a.Mean),
-				"value": round(a.Value), "circuit": []string{"closed", "half-open", "open"}[s.clients[a.Provider].Breaker.State()],
+	for _, task := range router.Tasks {
+		tiers := map[string]any{}
+		for tier, ps := range s.byTier {
+			arms := s.bandit.Stats(r.Context(), task, ps)
+			rows := make([]map[string]any, len(arms))
+			for i, a := range arms {
+				rows[i] = map[string]any{
+					"provider": a.Provider, "pulls": a.Pulls, "mean_reward": round(a.Mean),
+					"value": round(a.Value), "specialist": ps[i].HasTask(task),
+					"circuit": []string{"closed", "half-open", "open"}[s.clients[a.Provider].Breaker.State()],
+				}
 			}
+			tiers[tier] = rows
 		}
-		out[tier] = rows
+		out[task] = tiers
 	}
 	writeJSON(w, 200, out)
 }
 
 func (s *Server) models(w http.ResponseWriter, _ *http.Request) {
 	data := []map[string]string{}
-	for _, id := range []string{"auto", "small", "large"} {
+	for _, id := range []string{"auto", "small", "large", "coding", "research", "teaching", "general"} {
 		data = append(data, map[string]string{"id": id, "object": "model", "owned_by": "smart-llm-gateway"})
 	}
 	writeJSON(w, 200, map[string]any{"object": "list", "data": data})
@@ -356,9 +406,7 @@ func (s *Server) auth(r *http.Request) (config.Tenant, bool) {
 	if key == "" {
 		return config.Tenant{}, false
 	}
-	sum := sha256.Sum256([]byte(key))
-	t, ok := s.tenants[hex.EncodeToString(sum[:])]
-	return t, ok
+	return s.tenants.Lookup(r.Context(), key)
 }
 
 func (s *Server) recoverer(next http.Handler) http.Handler {

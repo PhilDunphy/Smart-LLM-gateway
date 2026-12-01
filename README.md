@@ -1,8 +1,12 @@
 # Smart LLM Gateway
 
-A multi-tenant **LLM inference gateway** that sits between your apps and your models. It **routes each prompt to the cheapest model that can handle it**, caches repeat answers, enforces per-team rate limits and budgets, redacts PII, blocks prompt injection, and **fails over automatically when a provider goes down**. Every decision is visible in Grafana.
+A multi-tenant **LLM inference gateway** that sits between your apps and your models. It **detects what kind of question each prompt is (coding, research, teaching) and how hard it is, then sends it to the best-suited, cheapest model**, caches repeat answers, enforces per-team rate limits and budgets, redacts PII, blocks prompt injection, and **fails over automatically when a provider goes down**. Every decision is visible in Grafana.
 
-It is OpenAI-compatible: point any OpenAI SDK at `http://localhost:8080/v1` and it just works.
+It is OpenAI-compatible: point any OpenAI SDK at it and it just works. It also ships a **built-in chat page**, so people can use it from a browser.
+
+Runs on **real free-tier models** (Groq, Google Gemini, OpenRouter) or on bundled mock models with no keys at all.
+
+![Chat UI](docs/images/chat-ui.png)
 
 ![Grafana dashboard](docs/images/grafana-dashboard.png)
 
@@ -30,16 +34,27 @@ flowchart LR
 
 | Feature | How |
 |---|---|
+| Task routing | Classifies each prompt as **coding, research, teaching or general** and tries that task's specialist models first (e.g. gpt-oss-120b / Qwen3 Coder for code, Gemini for research), then generalists, then the other tier. |
 | Learned routing | Difficulty classifier picks small vs large tier; an epsilon-greedy **multi-armed bandit** ranks providers by quality minus cost and learns from latency, errors and user feedback (`POST /v1/feedback`). |
 | Caching | Redis exact-match cache on normalised prompts (semantic cache in phase 2). |
+| Self-service keys | Invite-code signup in the web UI, admin API to create, list and revoke keys. Keys are shown once and stored hashed. |
 | Multi-tenancy | Hashed API keys, per-team **token-bucket rate limits** (atomic Redis Lua script), **daily token budgets**, cost per team. |
 | Guardrails | PII redaction (email, phone, card, Aadhaar) and prompt-injection blocking before anything leaves the gateway. |
 | Resilience | Timeouts, retries with jittered backoff, per-provider **circuit breakers**, failover within and across tiers, graceful shutdown. |
 | Observability | Prometheus metrics + provisioned Grafana dashboard, structured logs with request IDs. |
 
-## Quick start (no GPU, no API keys)
+## Ways to run it
 
-Needs Docker.
+| You have | Do this |
+|---|---|
+| Nothing but a browser | Use a deployed instance. Deploy your own for free in about 15 minutes: [docs/DEPLOY.md](docs/DEPLOY.md) |
+| A laptop, no Docker, no Go | Download a binary from **Releases** and follow [docs/QUICKSTART-BINARY.md](docs/QUICKSTART-BINARY.md) |
+| Go installed | `make run` (mock models) or `GROQ_API_KEY=... make run-cloud` (real models), then open http://localhost:8080 |
+| Docker | the full stack with Prometheus + Grafana below |
+
+When no Redis is configured, the gateway starts an **embedded in-memory Redis**, so a single binary works with zero setup.
+
+## Quick start with Docker (full stack, no API keys)
 
 ```bash
 make up          # gateway, Redis, 4 mock models, Prometheus, Grafana
@@ -60,7 +75,7 @@ curl -s localhost:8080/v1/chat/completions \
 # X-Gateway-Tier: small   X-Gateway-Provider: small-a   X-Cache: MISS   X-Gateway-Difficulty: 0.01
 ```
 
-`model` can be `auto` (let the router decide), `small` or `large`.
+`model` can be `auto` (let the router decide), a task (`coding`, `research`, `teaching`, `general`) or a tier (`small`, `large`).
 
 **Chaos:** `make chaos` makes the primary large model return errors 100% of the time; watch the circuit-breaker and failover panels, then `make heal`.
 
@@ -72,18 +87,23 @@ curl -s localhost:8080/v1/chat/completions \
 |---|---|
 | `POST /v1/chat/completions` | OpenAI-compatible chat (non-streaming in phase 1) |
 | `POST /v1/feedback` | `{request_id, score 0..1}` teaches the bandit |
+| `POST /v1/signup` | `{name, invite_code}` returns a new API key (when `SIGNUP_INVITE_CODE` is set) |
+| `GET/POST /admin/tenants`, `DELETE /admin/tenants/{name}` | key management with `ADMIN_TOKEN` |
+| `GET /` | web chat UI |
 | `GET /v1/router/stats` | Bandit values and circuit state per provider |
 | `GET /v1/models` | `auto`, `small`, `large` |
 | `GET /metrics`, `/healthz`, `/readyz` | Ops |
 
-Response headers explain every decision: `X-Gateway-Tier`, `X-Gateway-Difficulty`, `X-Gateway-Provider`, `X-Cache`, `X-Gateway-Failover-Tier`, `X-Guardrail-Redacted`, `X-Request-ID`.
+Response headers explain every decision: `X-Gateway-Task`, `X-Gateway-Specialist`, `X-Gateway-Tier`, `X-Gateway-Difficulty`, `X-Gateway-Provider`, `X-Cache`, `X-Gateway-Failover-Tier`, `X-Guardrail-Redacted`, `X-Request-ID`.
 
 ## Project layout
 
 ```
 cmd/gateway        gateway server
 cmd/mockllm        fake OpenAI-compatible model with a chaos switch
-internal/router    difficulty classifier + bandit
+internal/router    difficulty + task classifiers, per-task bandit
+internal/tenant    API key store (file + Redis), signup/admin
+internal/web       embedded chat UI
 internal/ratelimit Redis token bucket (Lua) + daily budgets
 internal/cache     response cache
 internal/guard     PII redaction + injection detection
@@ -106,7 +126,8 @@ make lint
 ## Roadmap
 
 - [x] **Phase 1:** gateway, routing, bandit, cache, guardrails, limits, failover, metrics, docker-compose, k6, CI
-- [ ] **Phase 2:** Helm chart, kind cluster, KEDA autoscaling, streaming, semantic cache, OpenTelemetry tracing
+- [x] **Phase 2:** real free-tier models, task-type routing, web chat UI, signup + admin keys, embedded Redis, release binaries, one-click Render deploy
+- [ ] **Phase 2.5:** streaming, semantic cache, OpenTelemetry tracing, Helm chart + KEDA on kind
 - [ ] **Phase 3:** Terraform on AWS (EKS, spot + scale-to-zero GPU node group, ElastiCache), Argo CD GitOps
 - [ ] **Phase 4:** Chaos Mesh experiments, priority queues, trained difficulty classifier
 
