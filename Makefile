@@ -1,4 +1,4 @@
-.PHONY: test lint build up down demo chaos heal load
+.PHONY: test lint build up down demo chaos heal load run run-cloud
 
 test:            ## unit + integration tests (no Docker needed)
 	go test -race ./...
@@ -10,6 +10,12 @@ lint:
 build:
 	go build -o bin/gateway ./cmd/gateway
 	go build -o bin/mockllm ./cmd/mockllm
+
+run:             ## run WITHOUT Docker: mock models + gateway (only Go needed)
+	./scripts/run-local.sh
+
+run-cloud:       ## run WITHOUT Docker against real models (set GROQ_API_KEY etc.)
+	PROVIDERS_FILE=config/providers.cloud.json ./scripts/run-local.sh
 
 up:              ## start the whole stack
 	docker compose up -d --build

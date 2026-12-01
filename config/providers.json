@@ -1,6 +1,6 @@
 [
-  {"name": "small-a", "tier": "small", "base_url": "http://mock-small-a:9000/v1", "model": "tiny-1b",  "cost_per_1k_tokens": 0.0,   "timeout_ms": 3000,  "latency_slo_ms": 500},
-  {"name": "small-b", "tier": "small", "base_url": "http://mock-small-b:9000/v1", "model": "tiny-3b",  "cost_per_1k_tokens": 0.0001, "timeout_ms": 3000,  "latency_slo_ms": 500},
-  {"name": "large-a", "tier": "large", "base_url": "http://mock-large-a:9000/v1", "model": "big-70b",  "cost_per_1k_tokens": 0.002, "timeout_ms": 15000, "latency_slo_ms": 3000},
-  {"name": "large-b", "tier": "large", "base_url": "http://mock-large-b:9000/v1", "model": "big-405b", "cost_per_1k_tokens": 0.005, "timeout_ms": 15000, "latency_slo_ms": 3000}
+  {"name": "small-a", "tier": "small", "base_url": "http://mock-small-a:9000/v1", "model": "tiny-1b", "cost_per_1k_tokens": 0.0, "timeout_ms": 3000, "latency_slo_ms": 500},
+  {"name": "small-b", "tier": "small", "base_url": "http://mock-small-b:9000/v1", "model": "tiny-3b-coder", "cost_per_1k_tokens": 0.0001, "timeout_ms": 3000, "latency_slo_ms": 500, "tasks": ["coding", "teaching"]},
+  {"name": "large-a", "tier": "large", "base_url": "http://mock-large-a:9000/v1", "model": "big-70b", "cost_per_1k_tokens": 0.002, "timeout_ms": 15000, "latency_slo_ms": 3000, "tasks": ["research", "teaching"]},
+  {"name": "large-b", "tier": "large", "base_url": "http://mock-large-b:9000/v1", "model": "big-405b", "cost_per_1k_tokens": 0.005, "timeout_ms": 15000, "latency_slo_ms": 3000, "tasks": ["coding", "research"]}
 ]

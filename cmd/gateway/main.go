@@ -11,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/redis/go-redis/v9"
 
 	"github.com/PhilDunphy/Smart-LLM-gateway/internal/config"
@@ -24,7 +25,14 @@ func main() {
 		log.Error("config", "err", err)
 		os.Exit(1)
 	}
-	rdb := redis.NewClient(&redis.Options{Addr: cfg.RedisAddr, DialTimeout: 2 * time.Second, ReadTimeout: 500 * time.Millisecond})
+	for _, p := range cfg.Skipped {
+		log.Warn("provider disabled: API key not set", "provider", p)
+	}
+	rdb, err := connectRedis(cfg, log)
+	if err != nil {
+		log.Error("redis", "err", err)
+		os.Exit(1)
+	}
 	srv := server.New(cfg, rdb, log)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -54,4 +62,39 @@ func main() {
 	defer cancel()
 	_ = hs.Shutdown(shutdownCtx)
 	_ = rdb.Close()
+}
+
+// connectRedis picks where shared state lives:
+//
+//	REDIS_URL  (e.g. rediss://...upstash.io)  hosted Redis, survives restarts
+//	REDIS_ADDR (host:port)                    docker-compose / Kubernetes
+//	neither                                   embedded in-process Redis, so the
+//	                                          single binary runs with zero setup
+//
+// Embedded mode is for one instance only: state is lost on restart and not
+// shared between replicas.
+func connectRedis(cfg *config.Config, log *slog.Logger) (*redis.Client, error) {
+	var opts *redis.Options
+	switch {
+	case cfg.RedisURL != "":
+		o, err := redis.ParseURL(cfg.RedisURL)
+		if err != nil {
+			return nil, err
+		}
+		opts = o
+		log.Info("using hosted redis", "addr", o.Addr, "tls", o.TLSConfig != nil)
+	case cfg.RedisAddr != "":
+		opts = &redis.Options{Addr: cfg.RedisAddr}
+		log.Info("using redis", "addr", cfg.RedisAddr)
+	default:
+		mr := miniredis.NewMiniRedis()
+		if err := mr.Start(); err != nil {
+			return nil, err
+		}
+		opts = &redis.Options{Addr: mr.Addr()}
+		log.Warn("no REDIS_URL/REDIS_ADDR: using embedded in-memory redis (single instance, state lost on restart)")
+	}
+	opts.DialTimeout = 2 * time.Second
+	opts.ReadTimeout = 500 * time.Millisecond
+	return redis.NewClient(opts), nil
 }

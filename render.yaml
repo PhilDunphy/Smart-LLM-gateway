@@ -1,0 +1,34 @@
+# One-click deploy on Render's free plan: https://render.com/deploy
+# Free HTTPS URL like https://smart-llm-gateway.onrender.com
+# Note: free services sleep after ~15 min idle; the first request then takes ~1 min.
+services:
+  - type: web
+    name: smart-llm-gateway
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /healthz
+    envVars:
+      - key: PROVIDERS_FILE
+        value: /config/providers.cloud.json
+      - key: TENANTS_FILE
+        value: /config/tenants.cloud.json   # no demo keys in public
+      - key: ADMIN_TOKEN
+        generateValue: true                 # Render creates a random secret
+      - key: SIGNUP_INVITE_CODE
+        sync: false                         # you type it in the dashboard
+      - key: REDIS_URL
+        sync: false                         # rediss://... from Upstash
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
+      - key: MAX_OUTPUT_TOKENS
+        value: "1024"
+      - key: FREE_TIER_RPM
+        value: "20"
+      - key: FREE_TIER_DAILY_TOKENS
+        value: "50000"

@@ -32,10 +32,10 @@ func TestBanditLearnsBetterProvider(t *testing.T) {
 	ctx := context.Background()
 	ps := []config.Provider{{Name: "a"}, {Name: "b"}}
 	for i := 0; i < 10; i++ {
-		_ = b.Update(ctx, "a", 0.3)
-		_ = b.Update(ctx, "b", 0.9)
+		_ = b.Update(ctx, "general", "a", 0.3)
+		_ = b.Update(ctx, "general", "b", 0.9)
 	}
-	ranked, _ := b.Rank(ctx, ps)
+	ranked, _ := b.Rank(ctx, "general", ps)
 	if ranked[0].Name != "b" {
 		t.Fatalf("expected b first, got %s", ranked[0].Name)
 	}
@@ -48,10 +48,10 @@ func TestBanditPenalisesCost(t *testing.T) {
 	ctx := context.Background()
 	ps := []config.Provider{{Name: "pricey", CostPer1K: 0.01}, {Name: "cheap", CostPer1K: 0}}
 	for i := 0; i < 10; i++ {
-		_ = b.Update(ctx, "pricey", 0.9)
-		_ = b.Update(ctx, "cheap", 0.8)
+		_ = b.Update(ctx, "general", "pricey", 0.9)
+		_ = b.Update(ctx, "general", "cheap", 0.8)
 	}
-	ranked, _ := b.Rank(ctx, ps)
+	ranked, _ := b.Rank(ctx, "general", ps)
 	if ranked[0].Name != "cheap" {
 		t.Fatalf("slightly better but 0.5 value-points pricier should lose, got %s", ranked[0].Name)
 	}

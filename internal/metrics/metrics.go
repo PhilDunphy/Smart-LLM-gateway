@@ -35,8 +35,8 @@ var (
 	}, []string{"result"})
 
 	RouterDecisions = promauto.NewCounterVec(prometheus.CounterOpts{
-		Name: "gateway_router_decisions_total", Help: "Tier chosen by the router.",
-	}, []string{"tier", "forced"})
+		Name: "gateway_router_decisions_total", Help: "Tier and task chosen by the router.",
+	}, []string{"tier", "task", "forced"})
 
 	Difficulty = promauto.NewHistogram(prometheus.HistogramOpts{
 		Name: "gateway_router_difficulty_score", Help: "Classifier difficulty score.",

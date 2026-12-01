@@ -1,6 +1,6 @@
 # Smart LLM Gateway: System Design
 
-**Status:** Phase 1 implemented (gateway, router, cache, guardrails, limits, failover, observability, local stack). Phases 2 to 4 planned below.
+**Status:** Phase 1 (gateway, router, cache, guardrails, limits, failover, observability) and Phase 2 (real models, task routing, web UI, self-service keys, public deploy) implemented. Later phases planned below.
 
 ## 1. Problem
 
@@ -79,6 +79,13 @@ Two separate questions:
 * **Which provider in that tier?** An **epsilon-greedy multi-armed bandit**. Value = mean reward − cost_weight × price. 90% of the time pick the best value (exploit), 10% put a random one first (explore) so providers recover from bad luck. Reward is 1 for a fast success, 0.5 for a slow success, 0 for failure, plus explicit user feedback scores. Untried providers start optimistic (1.0) so they get tried. *Why not Thompson sampling or UCB?* Both are better in theory; epsilon-greedy is one line to explain and good enough at this scale. It's a drop-in upgrade.
 
 Bandit stats live in **Redis**, so all replicas learn together and a restart loses nothing.
+
+### 5.2b Task-type routing (phase 2)
+Difficulty tells us *how strong* a model must be; task type tells us *what kind* of model. Each provider declares `tasks` it specialises in (e.g. gpt-oss-120b: coding + research; Gemini Flash: research + teaching; Llama 8B: teaching). The task classifier labels each prompt coding, research, teaching or general, using weighted keywords with the **latest user turn weighted most** ("now explain it simply" switches a coding chat to teaching) and code blocks as a strong coding signal.
+
+Candidate order = specialists in the chosen tier → other models in that tier → specialists in the other tier → everyone else. The bandit ranks *within* each group, and its stats are kept **per (task, provider)**, because a model can be excellent at code and average at teaching. A specialist outage therefore never fails the request, it just degrades to a generalist, and the response headers (`X-Gateway-Task`, `X-Gateway-Specialist`) show what happened.
+
+*Trade-off:* keyword classification is cheap and explainable but misses phrasing it hasn't seen. The labelled traffic plus 👍/👎 feedback is exactly the dataset needed to train an embedding classifier later.
 
 ### 5.3 Caching
 Phase 1 is exact match on the normalised conversation (lower-cased, whitespace-collapsed), keyed by tier. Only cached when temperature ≤ 0.3, because high temperature means the caller wants varied answers. TTL 10 min, Redis `allkeys-lru` caps memory.
@@ -159,9 +166,17 @@ k6, 90 s, ~42 req/s mixed traffic from two tenants (70% easy, 30% hard prompts),
 | Gateway pod killed | Stateless: the load balancer routes elsewhere, graceful shutdown drains in-flight calls. |
 | Tenant floods | Its own bucket empties; other tenants untouched. |
 
-## 10. Deployment plan (phases 2 to 4)
+## 10. Deployment
 
-**Phase 2: Kubernetes**
+**Phase 2 (done): public, free, no Docker needed for users**
+* Real providers over their OpenAI-compatible APIs (Groq, Gemini, OpenRouter). A provider whose key env var is empty is skipped at startup, so one config works with 1 key or 5.
+* Render free web service (HTTPS, Dockerfile, `render.yaml` blueprint) + Upstash free Redis over TLS (`REDIS_URL=rediss://…`). Cost $0. Trade-off: the free instance sleeps when idle (cold start ~1 min).
+* Users need nothing installed: a built-in chat page (embedded in the binary), self-service keys via invite code, rate-limited per IP. Developers use any OpenAI SDK.
+* Without any Redis configured, the gateway runs an **embedded in-process Redis** (miniredis). That makes a single downloadable binary work with zero setup. Trade-off: single instance only and state is lost on restart, so production always sets `REDIS_URL`.
+* Release workflow builds Windows/macOS/Linux binaries on every `v*` tag.
+* Free-quota protection: free-tier limits per signup, `max_tokens` cap, caching, failover on provider 429s.
+
+**Phase 2.5: Kubernetes**
 * Helm chart for gateway + mocks; local `kind`/`k3d` cluster.
 * HPA on CPU, then **KEDA** scaling on request rate (Prometheus scaler) and, for self-hosted models, on queue depth.
 * PodDisruptionBudget, readiness/liveness probes (`/readyz`, `/healthz`), resource requests/limits.

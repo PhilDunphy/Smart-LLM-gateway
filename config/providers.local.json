@@ -1,0 +1,6 @@
+[
+  {"name": "small-a", "tier": "small", "base_url": "http://localhost:9001/v1", "model": "tiny-1b", "cost_per_1k_tokens": 0.0, "timeout_ms": 3000, "latency_slo_ms": 500},
+  {"name": "small-b", "tier": "small", "base_url": "http://localhost:9002/v1", "model": "tiny-3b-coder", "cost_per_1k_tokens": 0.0001, "timeout_ms": 3000, "latency_slo_ms": 500, "tasks": ["coding", "teaching"]},
+  {"name": "large-a", "tier": "large", "base_url": "http://localhost:9003/v1", "model": "big-70b", "cost_per_1k_tokens": 0.002, "timeout_ms": 15000, "latency_slo_ms": 3000, "tasks": ["research", "teaching"]},
+  {"name": "large-b", "tier": "large", "base_url": "http://localhost:9004/v1", "model": "big-405b", "cost_per_1k_tokens": 0.005, "timeout_ms": 15000, "latency_slo_ms": 3000, "tasks": ["coding", "research"]}
+]
