@@ -34,7 +34,7 @@ flowchart LR
 
 | Feature | How |
 |---|---|
-| Task routing | Classifies each prompt as **coding, research, teaching or general** and tries that task's specialist models first (e.g. gpt-oss-120b / Qwen3 Coder for code, Gemini for research), then generalists, then the other tier. |
+| Task routing | Classifies each prompt as **coding, research, teaching or general** and tries that task's specialist models first (e.g. gpt-oss for code, Gemini for research), then generalists, then the other tier. |
 | Learned routing | Difficulty classifier picks small vs large tier; an epsilon-greedy **multi-armed bandit** ranks providers by quality minus cost and learns from latency, errors and user feedback (`POST /v1/feedback`). |
 | Caching | Redis exact-match cache on normalised prompts (semantic cache in phase 2). |
 | Self-service keys | Invite-code signup in the web UI, admin API to create, list and revoke keys. Keys are shown once and stored hashed. |
