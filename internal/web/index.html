@@ -53,6 +53,7 @@ dialog input{width:100%}
   <h1>Smart LLM Gateway</h1>
   <span class="sub">each message goes to the model that's best for it</span>
   <span class="spacer"></span>
+  <button class="btn" id="newBtn" title="Start a fresh conversation">New chat</button>
   <button class="btn" id="keyBtn">API key</button>
 </header>
 <main id="main"><div class="wrap" id="log">
@@ -116,6 +117,9 @@ fetch('/v1/info').then(r => r.json()).then(i => { if (i.signup_enabled) $('signu
 
 function openKey(){ $('keyIn').value = key; $('dlg').showModal(); }
 $('keyBtn').onclick = openKey;
+// A fresh chat matters for caching: the gateway caches whole conversations,
+// so repeating a question inside a long chat is a different request.
+$('newBtn').onclick = () => { history = []; $('log').replaceChildren(); $('input').focus(); };
 $('dlg').addEventListener('close', () => { if ($('dlg').returnValue === 'save') { key = $('keyIn').value.trim(); store.set('gw_key', key); } });
 $('suBtn').onclick = async () => {
   $('suOut').textContent = '';
@@ -168,7 +172,11 @@ async function send(){
     const h = (n) => r.headers.get(n);
     const meta = document.createElement('div'); meta.className = 'meta';
     meta.append(tag(h('X-Gateway-Task') || '?'), tag((h('X-Gateway-Tier') === 'large' ? 'strong' : 'fast') + ' tier'));
-    if (h('X-Cache') === 'HIT') meta.append(tag('cached', 'hit')); else meta.append(tag(j.model || h('X-Gateway-Provider') || ''));
+    if (h('X-Cache') === 'HIT') meta.append(tag('cached · $0', 'hit'));
+    else {
+      if (h('X-Gateway-Provider')) meta.append(tag(h('X-Gateway-Provider')));
+      if (j.model && j.model !== h('X-Gateway-Provider')) meta.append(tag(j.model));
+    }
     if (h('X-Gateway-Failover-Tier')) meta.append(tag('failover', 'fo'));
     meta.append(tag(ms + ' ms'), tag((j.usage?.total_tokens || 0) + ' tokens'));
     const up = document.createElement('button'); up.className = 'fb'; up.textContent = '👍'; up.title = 'Good answer';
