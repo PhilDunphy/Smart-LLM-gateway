@@ -3,11 +3,13 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -81,6 +83,12 @@ func connectRedis(cfg *config.Config, log *slog.Logger) (*redis.Client, error) {
 		if err != nil {
 			return nil, err
 		}
+		if o.TLSConfig == nil && strings.Contains(o.Addr, ".upstash.io") {
+			// Upstash only accepts TLS. A plain redis:// URL fails with a
+			// confusing "EOF", so upgrade it and say so.
+			o.TLSConfig = &tls.Config{MinVersion: tls.VersionTLS12}
+			log.Warn("REDIS_URL uses redis:// but Upstash requires TLS: using TLS anyway (prefer rediss://)")
+		}
 		opts = o
 		log.Info("using hosted redis", "addr", o.Addr, "tls", o.TLSConfig != nil)
 	case cfg.RedisAddr != "":
@@ -96,5 +104,15 @@ func connectRedis(cfg *config.Config, log *slog.Logger) (*redis.Client, error) {
 	}
 	opts.DialTimeout = 2 * time.Second
 	opts.ReadTimeout = 500 * time.Millisecond
-	return redis.NewClient(opts), nil
+	rdb := redis.NewClient(opts)
+	// Fail loudly at startup instead of on the first signup. We still start,
+	// because the gateway can serve chat (fail-open) without Redis.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := rdb.Ping(ctx).Err(); err != nil {
+		log.Error("cannot reach redis: check REDIS_URL (Upstash needs rediss:// and the real password)", "err", err)
+	} else {
+		log.Info("redis connected")
+	}
+	return rdb, nil
 }
