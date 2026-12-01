@@ -1,0 +1,18 @@
+[
+  {
+    "name": "team-alpha",
+    "api_key_sha256": "684455aba2f4e49856693f862d62ed1756ea87a33e1d4340560fe704c7eee471",
+    "requests_per_minute": 3000,
+    "burst": 200,
+    "daily_token_budget": 2000000,
+    "priority": "high"
+  },
+  {
+    "name": "team-beta",
+    "api_key_sha256": "d18241e127ee84c855b692c684e0d23b5fb0f73870dab1381061a3ba65866277",
+    "requests_per_minute": 30,
+    "burst": 5,
+    "daily_token_budget": 20000,
+    "priority": "low"
+  }
+]
