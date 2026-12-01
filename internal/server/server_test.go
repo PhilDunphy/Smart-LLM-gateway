@@ -270,3 +270,65 @@ func TestUIAndInfo(t *testing.T) {
 		t.Fatalf("info: %d %s", w.Code, w.Body)
 	}
 }
+
+// A provider with no server key is only usable with the caller's own key,
+// and own-key calls don't spend the tenant's budget.
+func TestBringYourOwnKey(t *testing.T) {
+	var gotAuth atomic.Value
+	byo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth.Store(r.Header.Get("Authorization"))
+		if r.Header.Get("Authorization") != "Bearer user-groq-key" {
+			http.Error(w, "unauthorized", 401)
+			return
+		}
+		fmt.Fprint(w, `{"id":"x","model":"groq-model","choices":[{"index":0,"message":{"role":"assistant","content":"hi"}}],"usage":{"total_tokens":40}}`)
+	}))
+	defer byo.Close()
+
+	mr := miniredis.RunT(t)
+	fakes := map[string]*fakeLLM{"small-a": newFake(t, "small-a")}
+	cfg := &config.Config{
+		CacheTTL: time.Minute, RouterThreshold: 0.5, InjectionMode: "block", MaxOutputTokens: 512,
+		BreakerThreshold: 5, BreakerCooldown: time.Minute,
+		Tenants: []config.Tenant{{Name: "beta", APIKeySHA256: sha(keyB), RequestsPerMinute: 600, Burst: 100, DailyTokenBudget: 100}},
+		Providers: []config.Provider{
+			{Name: "small-a", Tier: "small", BaseURL: fakes["small-a"].srv.URL, TimeoutMS: 1000, LatencySLOMS: 1000},
+			{Name: "groq", Tier: "small", BaseURL: byo.URL, APIKeyEnv: "GROQ_API_KEY", NoServerKey: true, TimeoutMS: 1000, LatencySLOMS: 1000},
+		},
+	}
+	h := New(cfg, redis.NewClient(&redis.Options{Addr: mr.Addr()}), slog.New(slog.NewTextHandler(io.Discard, nil))).Handler()
+	send := func(withKey bool, content string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"temperature":1,"messages":[{"role":"user","content":"`+content+`"}]}`))
+		r.Header.Set("Authorization", "Bearer "+keyB)
+		if withKey {
+			r.Header.Set("X-Provider-Key-Groq", "user-groq-key")
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+
+	// Without own key: the keyless provider is never tried.
+	w := send(false, "a")
+	if w.Header().Get("X-Gateway-Provider") != "small-a" || w.Header().Get("X-Gateway-Key") != "gateway" || gotAuth.Load() != nil {
+		t.Fatalf("headers=%v auth=%v", w.Header(), gotAuth.Load())
+	}
+	// With own key: own-key provider goes first and uses the caller's key.
+	w = send(true, "b")
+	if w.Code != 200 || w.Header().Get("X-Gateway-Provider") != "groq" || w.Header().Get("X-Gateway-Key") != "own" {
+		t.Fatalf("code=%d headers=%v body=%s", w.Code, w.Header(), w.Body)
+	}
+	// Budget: only the first (gateway-key, 15 tokens) call counted.
+	used, _ := mr.Get("budget:beta:" + time.Now().UTC().Format("2006-01-02"))
+	if used != "15" {
+		t.Fatalf("budget used=%q, own-key call must not count", used)
+	}
+	// Exhaust the budget: without a key -> 429, with a key -> still served by own key.
+	mr.Set("budget:beta:"+time.Now().UTC().Format("2006-01-02"), "100")
+	if w := send(false, "c"); w.Code != 429 {
+		t.Fatalf("over budget without key: %d", w.Code)
+	}
+	if w := send(true, "d"); w.Code != 200 || w.Header().Get("X-Gateway-Provider") != "groq" {
+		t.Fatalf("over budget with key: %d %v", w.Code, w.Header())
+	}
+}

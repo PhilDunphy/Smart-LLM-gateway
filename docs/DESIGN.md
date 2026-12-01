@@ -87,6 +87,11 @@ Candidate order = specialists in the chosen tier → other models in that tier �
 
 *Trade-off:* keyword classification is cheap and explainable but misses phrasing it hasn't seen. The labelled traffic plus 👍/👎 feedback is exactly the dataset needed to train an embedding classifier later.
 
+### 5.2c Bring your own key (BYOK)
+Shared free quotas run out when many people use one deployment. Callers can attach their own provider keys as `X-Provider-Key-<name>` headers. For that request, providers they have a key for are tried first (their quota before the shared one), the call doesn't count against the tenant's daily budget, and when the budget *is* exhausted the request is still served, but only by providers the caller has a key for. Providers the server has no key for stay configured and are usable only via BYOK. Keys live only in the request: never stored, logged or cached.
+
+*Trade-offs:* the caller must trust the gateway operator with their key in transit (TLS, no storage). Cached answers are shared, so a BYOK call can benefit others, which is acceptable for public prompts. An enterprise version would encrypt per-tenant keys at rest (KMS) instead of per-request headers.
+
 ### 5.3 Caching
 Phase 1 is exact match on the normalised conversation (lower-cased, whitespace-collapsed), keyed by tier. Only cached when temperature ≤ 0.3, because high temperature means the caller wants varied answers. TTL 10 min, Redis `allkeys-lru` caps memory.
 

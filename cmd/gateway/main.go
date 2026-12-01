@@ -28,7 +28,7 @@ func main() {
 		os.Exit(1)
 	}
 	for _, p := range cfg.Skipped {
-		log.Warn("provider disabled: API key not set", "provider", p)
+		log.Warn("no server key: provider only used by callers who bring their own key", "provider", p)
 	}
 	rdb, err := connectRedis(cfg, log)
 	if err != nil {

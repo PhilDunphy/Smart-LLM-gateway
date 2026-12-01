@@ -42,6 +42,8 @@ dialog{border:1px solid var(--line);border-radius:12px;background:var(--panel);c
 dialog::backdrop{background:rgba(0,0,0,.4)}
 dialog label{display:block;font-size:13px;color:var(--muted);margin:10px 0 4px}
 dialog input{width:100%}
+dialog a{color:var(--accent)}
+dialog{max-height:90vh;overflow-y:auto}
 .row{display:flex;gap:8px;justify-content:flex-end;margin-top:14px}
 .key{font-family:ui-monospace,monospace;font-size:12px;word-break:break-all;background:var(--bg);padding:8px;border-radius:6px;margin-top:8px}
 .hint{font-size:12px;color:var(--muted)}
@@ -82,6 +84,12 @@ dialog input{width:100%}
     <label for="keyIn">Paste a key</label>
     <input id="keyIn" placeholder="sk-…" autocomplete="off">
     <div class="hint">Stored only in this browser.</div>
+    <div id="byokBox" hidden>
+      <hr style="border:none;border-top:1px solid var(--line);margin:16px 0">
+      <strong>Use your own provider keys (optional)</strong>
+      <div class="hint">Your messages then use your own free quota instead of the shared one, and keep working after the shared daily limit. Keys stay in this browser and are sent only with your requests. The gateway never stores them.</div>
+      <div id="byokFields"></div>
+    </div>
     <div id="signupBox" hidden>
       <hr style="border:none;border-top:1px solid var(--line);margin:16px 0">
       <strong>No key yet? Get one</strong>
@@ -113,14 +121,42 @@ for (const e of examples) {
   c.onclick = () => { $('input').value = e; send(); }; $('chips').appendChild(c);
 }
 
-fetch('/v1/info').then(r => r.json()).then(i => { if (i.signup_enabled) $('signupBox').hidden = false; }).catch(() => {});
+const links = { groq: 'https://console.groq.com/keys', gemini: 'https://aistudio.google.com/apikey', openrouter: 'https://openrouter.ai/keys' };
+let providerKeyNames = [];
+fetch('/v1/info').then(r => r.json()).then(i => {
+  if (i.signup_enabled) $('signupBox').hidden = false;
+  providerKeyNames = [...new Set((i.providers || []).map(p => p.key_name).filter(Boolean))];
+  if (!providerKeyNames.length) return;
+  $('byokBox').hidden = false;
+  for (const n of providerKeyNames) {
+    const l = document.createElement('label'); l.htmlFor = 'pk_' + n;
+    l.textContent = n.charAt(0).toUpperCase() + n.slice(1) + ' key ';
+    if (links[n]) { const a = document.createElement('a'); a.href = links[n]; a.target = '_blank'; a.rel = 'noopener'; a.textContent = '(get one free)'; l.appendChild(a); }
+    const inp = document.createElement('input'); inp.id = 'pk_' + n; inp.type = 'password'; inp.autocomplete = 'off';
+    inp.placeholder = 'leave empty to use the shared key';
+    $('byokFields').append(l, inp);
+  }
+}).catch(() => {});
+function providerHeaders(){
+  const h = {};
+  for (const n of providerKeyNames) { const v = store.get('gw_pk_' + n); if (v) h['X-Provider-Key-' + n] = v; }
+  return h;
+}
 
-function openKey(){ $('keyIn').value = key; $('dlg').showModal(); }
+function openKey(){
+  $('keyIn').value = key;
+  for (const n of providerKeyNames) { const el = $('pk_' + n); if (el) el.value = store.get('gw_pk_' + n) || ''; }
+  $('dlg').showModal();
+}
 $('keyBtn').onclick = openKey;
 // A fresh chat matters for caching: the gateway caches whole conversations,
 // so repeating a question inside a long chat is a different request.
 $('newBtn').onclick = () => { history = []; $('log').replaceChildren(); $('input').focus(); };
-$('dlg').addEventListener('close', () => { if ($('dlg').returnValue === 'save') { key = $('keyIn').value.trim(); store.set('gw_key', key); } });
+$('dlg').addEventListener('close', () => {
+  if ($('dlg').returnValue !== 'save') return;
+  key = $('keyIn').value.trim(); store.set('gw_key', key);
+  for (const n of providerKeyNames) { const el = $('pk_' + n); if (el) store.set('gw_pk_' + n, el.value.trim()); }
+});
 $('suBtn').onclick = async () => {
   $('suOut').textContent = '';
   const r = await fetch('/v1/signup', { method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -161,7 +197,7 @@ async function send(){
   const t0 = performance.now();
   try {
     const r = await fetch('/v1/chat/completions', { method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key, ...providerHeaders() },
       body: JSON.stringify({ model: $('mode').value, messages: history }) });
     const j = await r.json();
     const ms = Math.round(performance.now() - t0);
@@ -178,6 +214,7 @@ async function send(){
       if (j.model && j.model !== h('X-Gateway-Provider')) meta.append(tag(j.model));
     }
     if (h('X-Gateway-Failover-Tier')) meta.append(tag('failover', 'fo'));
+    if (h('X-Gateway-Key') === 'own') meta.append(tag('your key', 'hit'));
     meta.append(tag(ms + ' ms'), tag((j.usage?.total_tokens || 0) + ' tokens'));
     const up = document.createElement('button'); up.className = 'fb'; up.textContent = '👍'; up.title = 'Good answer';
     const down = document.createElement('button'); down.className = 'fb'; down.textContent = '👎'; down.title = 'Bad answer';

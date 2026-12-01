@@ -17,14 +17,16 @@ import (
 // whether self-service signup is open. No secrets in here.
 func (s *Server) info(w http.ResponseWriter, _ *http.Request) {
 	type prov struct {
-		Name  string   `json:"name"`
-		Tier  string   `json:"tier"`
-		Model string   `json:"model"`
-		Tasks []string `json:"tasks"`
+		Name      string   `json:"name"`
+		Tier      string   `json:"tier"`
+		Model     string   `json:"model"`
+		Tasks     []string `json:"tasks"`
+		KeyName   string   `json:"key_name,omitempty"` // send your own as X-Provider-Key-<key_name>
+		ServerKey bool     `json:"server_key"`         // false = only works with your own key
 	}
 	ps := []prov{}
 	for _, p := range s.cfg.Providers {
-		ps = append(ps, prov{p.Name, p.Tier, p.Model, p.Tasks})
+		ps = append(ps, prov{p.Name, p.Tier, p.Model, p.Tasks, p.KeyName(), !p.NoServerKey})
 	}
 	writeJSON(w, 200, map[string]any{
 		"signup_enabled": s.cfg.SignupCode != "",

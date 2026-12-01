@@ -37,6 +37,7 @@ flowchart LR
 | Task routing | Classifies each prompt as **coding, research, teaching or general** and tries that task's specialist models first (e.g. gpt-oss for code, Gemini for research), then generalists, then the other tier. |
 | Learned routing | Difficulty classifier picks small vs large tier; an epsilon-greedy **multi-armed bandit** ranks providers by quality minus cost and learns from latency, errors and user feedback (`POST /v1/feedback`). |
 | Caching | Redis exact-match cache on normalised prompts (semantic cache in phase 2). |
+| Bring your own key | Users can attach their own Groq/Gemini/OpenRouter keys per request (`X-Provider-Key-<name>` headers or the chat page). Those calls skip the shared budget, keep working after it runs out, and keys are never stored. |
 | Self-service keys | Invite-code signup in the web UI, admin API to create, list and revoke keys. Keys are shown once and stored hashed. |
 | Multi-tenancy | Hashed API keys, per-team **token-bucket rate limits** (atomic Redis Lua script), **daily token budgets**, cost per team. |
 | Guardrails | PII redaction (email, phone, card, Aadhaar) and prompt-injection blocking before anything leaves the gateway. |

@@ -148,12 +148,23 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 2. Daily token budget.
+	// Bring-your-own-key: callers may attach their own provider keys as
+	// X-Provider-Key-<Name> headers. They are used for this request only,
+	// never stored or logged, and calls made with them don't touch the
+	// tenant's budget (the caller pays their own provider).
+	keys := s.userKeys(r)
+
+	// 2. Daily token budget. Over budget with own keys = keep going, but
+	// only on providers the caller has a key for.
+	ownKeysOnly := false
 	if t.DailyTokenBudget > 0 {
 		if used, err := s.limiter.BudgetUsed(ctx, t.Name); err == nil && used >= t.DailyTokenBudget {
-			metrics.Rejected.WithLabelValues(t.Name, "budget").Inc()
-			writeErr(w, 429, "budget_exceeded", fmt.Sprintf("daily token budget of %d used up", t.DailyTokenBudget))
-			return
+			if len(keys) == 0 {
+				metrics.Rejected.WithLabelValues(t.Name, "budget").Inc()
+				writeErr(w, 429, "budget_exceeded", fmt.Sprintf("daily token budget of %d used up; add your own provider key to keep going", t.DailyTokenBudget))
+				return
+			}
+			ownKeysOnly = true
 		}
 	}
 
@@ -205,7 +216,7 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 6. Call providers.
-	resp, p, err := s.callWithFailover(ctx, task, tier, req)
+	resp, p, byok, err := s.callWithFailover(ctx, task, tier, req, keys, ownKeysOnly)
 	if err != nil {
 		metrics.Requests.WithLabelValues(t.Name, tier, "none", "503").Inc()
 		s.log.Error("all providers failed", "req", reqID, "tier", tier, "err", err)
@@ -219,12 +230,16 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		tokens = estimateTokens(req, resp)
 		resp.Usage.TotalTokens = tokens
 	}
-	if err := s.limiter.Spend(ctx, t.Name, tokens); err != nil {
-		s.log.Warn("budget accounting failed", "err", err)
+	if !byok {
+		if err := s.limiter.Spend(ctx, t.Name, tokens); err != nil {
+			s.log.Warn("budget accounting failed", "err", err)
+		}
 	}
 	metrics.Tokens.WithLabelValues(t.Name, p.Name, "prompt").Add(float64(resp.Usage.PromptTokens))
 	metrics.Tokens.WithLabelValues(t.Name, p.Name, "completion").Add(float64(resp.Usage.CompletionTokens))
-	metrics.CostUSD.WithLabelValues(t.Name, p.Name).Add(float64(tokens) / 1000 * p.CostPer1K)
+	if !byok { // own-key spend is the caller's, not ours
+		metrics.CostUSD.WithLabelValues(t.Name, p.Name).Add(float64(tokens) / 1000 * p.CostPer1K)
+	}
 	if saved := float64(tokens) / 1000 * (s.largeRef - p.CostPer1K); saved > 0 {
 		metrics.SavedUSD.WithLabelValues(t.Name, "routing").Add(saved)
 	}
@@ -242,10 +257,15 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Gateway-Failover-Tier", p.Tier)
 	}
 	w.Header().Set("X-Gateway-Specialist", strconv.FormatBool(p.HasTask(task)))
+	if byok {
+		w.Header().Set("X-Gateway-Key", "own")
+	} else {
+		w.Header().Set("X-Gateway-Key", "gateway")
+	}
 	if ckey != "" {
 		w.Header().Set("X-Cache", "MISS")
 	}
-	s.log.Info("chat", "req", reqID, "tenant", t.Name, "tier", tier, "task", task, "provider", p.Name,
+	s.log.Info("chat", "req", reqID, "tenant", t.Name, "tier", tier, "task", task, "provider", p.Name, "own_key", byok,
 		"difficulty", f.Score, "tokens", tokens, "ms", time.Since(start).Milliseconds())
 	writeJSON(w, 200, resp)
 }
@@ -259,15 +279,32 @@ func (s *Server) chat(w http.ResponseWriter, r *http.Request) {
 //
 // So a coding prompt reaches a coding model first, but the request still
 // succeeds if every coding model is down.
-func (s *Server) candidates(ctx context.Context, task, tier string) []config.Provider {
+//
+// Providers the request can't authenticate to are left out: no server key
+// and no caller key, or (ownKeysOnly) no caller key. Within each group,
+// providers the caller brought a key for go first, so their own quota is
+// used before the shared one.
+func (s *Server) candidates(ctx context.Context, task, tier string, keys map[string]string, ownKeysOnly bool) []config.Provider {
 	var out []config.Provider
 	add := func(ps []config.Provider) {
 		ranked, _ := s.bandit.Rank(ctx, task, ps)
-		out = append(out, ranked...)
+		var own, shared []config.Provider
+		for _, p := range ranked {
+			if keys[p.KeyName()] != "" && p.KeyName() != "" {
+				own = append(own, p)
+			} else {
+				shared = append(shared, p)
+			}
+		}
+		out = append(append(out, own...), shared...)
 	}
 	for _, t := range []string{tier, otherTier(tier)} {
 		var spec, rest []config.Provider
 		for _, p := range s.byTier[t] {
+			hasOwn := p.KeyName() != "" && keys[p.KeyName()] != ""
+			if (p.NoServerKey || ownKeysOnly) && !hasOwn {
+				continue
+			}
 			if p.HasTask(task) {
 				spec = append(spec, p)
 			} else {
@@ -283,12 +320,16 @@ func (s *Server) candidates(ctx context.Context, task, tier string) []config.Pro
 // callWithFailover tries candidates in order. Each provider gets up to 2
 // attempts with jittered exponential backoff; providers whose circuit is
 // open are skipped instantly.
-func (s *Server) callWithFailover(ctx context.Context, task, tier string, req api.ChatRequest) (*api.ChatResponse, config.Provider, error) {
-	cands := s.candidates(ctx, task, tier)
+func (s *Server) callWithFailover(ctx context.Context, task, tier string, req api.ChatRequest, keys map[string]string, ownKeysOnly bool) (*api.ChatResponse, config.Provider, bool, error) {
+	cands := s.candidates(ctx, task, tier, keys, ownKeysOnly)
 
-	lastErr := errors.New("no provider available (all circuits open)")
+	lastErr := errors.New("no provider available (all circuits open, or no key for any provider)")
 	for i, p := range cands {
 		c := s.clients[p.Name]
+		userKey := ""
+		if p.KeyName() != "" {
+			userKey = keys[p.KeyName()]
+		}
 		if !c.Breaker.Allow() {
 			metrics.ProviderAttempts.WithLabelValues(p.Name, "circuit_open").Inc()
 			continue
@@ -298,12 +339,12 @@ func (s *Server) callWithFailover(ctx context.Context, task, tier string, req ap
 				backoff := time.Duration(100*(1<<attempt)+mrand.IntN(100)) * time.Millisecond
 				select {
 				case <-ctx.Done():
-					return nil, p, ctx.Err()
+					return nil, p, false, ctx.Err()
 				case <-time.After(backoff):
 				}
 			}
 			t0 := time.Now()
-			resp, err := c.Chat(ctx, req)
+			resp, err := c.Chat(ctx, req, userKey)
 			if err == nil {
 				c.Breaker.Success()
 				metrics.ProviderAttempts.WithLabelValues(p.Name, "ok").Inc()
@@ -317,7 +358,7 @@ func (s *Server) callWithFailover(ctx context.Context, task, tier string, req ap
 				if i > 0 {
 					metrics.Failovers.WithLabelValues(tier, p.Tier).Inc()
 				}
-				return resp, p, nil
+				return resp, p, userKey != "", nil
 			}
 			lastErr = err
 			c.Breaker.Failure()
@@ -329,7 +370,22 @@ func (s *Server) callWithFailover(ctx context.Context, task, tier string, req ap
 		}
 		_ = s.bandit.Update(ctx, task, p.Name, 0)
 	}
-	return nil, config.Provider{}, lastErr
+	return nil, config.Provider{}, false, lastErr
+}
+
+// userKeys reads X-Provider-Key-<Name> headers for configured providers.
+func (s *Server) userKeys(r *http.Request) map[string]string {
+	keys := map[string]string{}
+	for _, p := range s.cfg.Providers {
+		name := p.KeyName()
+		if name == "" {
+			continue
+		}
+		if v := strings.TrimSpace(r.Header.Get("X-Provider-Key-" + name)); v != "" && len(v) < 512 {
+			keys[name] = v
+		}
+	}
+	return keys
 }
 
 func (s *Server) feedback(w http.ResponseWriter, r *http.Request) {
