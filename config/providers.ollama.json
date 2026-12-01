@@ -1,0 +1,5 @@
+[
+  {"name": "ollama-small", "tier": "small", "base_url": "http://ollama:11434/v1", "model": "qwen2.5:0.5b", "cost_per_1k_tokens": 0.0, "timeout_ms": 60000, "latency_slo_ms": 5000},
+  {"name": "ollama-large", "tier": "large", "base_url": "http://ollama:11434/v1", "model": "llama3.2:3b",  "cost_per_1k_tokens": 0.0005, "timeout_ms": 120000, "latency_slo_ms": 15000},
+  {"name": "mock-large-backup", "tier": "large", "base_url": "http://mock-large-a:9000/v1", "model": "big-70b", "cost_per_1k_tokens": 0.002, "timeout_ms": 15000, "latency_slo_ms": 3000}
+]
