@@ -12,7 +12,7 @@ You need **at least one**. More keys means more specialists and more failover op
 |---|---|---|
 | **Groq** (recommended first) | https://console.groq.com/keys | Fast Llama 8B (teaching), gpt-oss-20b (coding), gpt-oss-120b (coding + research), Llama 70B (teaching) |
 | **Google Gemini** | https://aistudio.google.com/apikey | Gemini Flash (research + teaching, long context) |
-| **OpenRouter** | https://openrouter.ai/keys | Qwen3 Coder (coding), a free fallback router |
+| **OpenRouter** | https://openrouter.ai/keys | A free fallback router that picks among OpenRouter's current free models |
 
 Keep them private. They go into Render's secret settings, never into Git.
 
